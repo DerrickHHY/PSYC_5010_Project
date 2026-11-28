@@ -1,0 +1,729 @@
+---
+title: "PSY_5010_Project"
+author: "YG, HHY"
+date: "2026-11-21"
+output: html_document
+---
+
+# initial setting
+
+```{r}
+library(tidyverse)
+library(interactions)
+library(performance)
+library(lavaan)
+library(lme4)
+library(lmerTest)
+library(estimatr)
+library(patchwork)
+library(DiagrammeR)
+library(rsvg)
+```
+
+# data load and clean
+
+```{r}
+dati = read_csv(
+  "ESS11e04_2.csv",
+  col_select = c(stflife,  # DV
+                 sclmeet, inprdsc, #moderator 
+                 hltprhc, hltprhb, hltprbp, hltprdi, hltprsc, hltprca, # IV
+                 hltpral, hltprbn, hltprpa, hltprpf, hltprsd, hltprsh, # IV
+                 hltprnt, hltprref, hltprdk, hltprna,   # IV checker
+                 hlthhmp, # mediator 
+                 cntry, agea, gndr, pspwght, anweight, eisced, hinctnta # control
+                 ),
+  show_col_types = FALSE
+)
+n_total_all <- nrow(dati)  
+
+
+dis_items <- c("hltprhc", "hltprhb", "hltprbp", "hltprdi", "hltprsc",
+               "hltpral", "hltprbn", "hltprpa", "hltprpf", "hltprsd", "hltprsh") # 11 condition items; cancer is handled separately below 
+dati$chronic_n <- rowSums(dati[dis_items])
+card_miss <- rowSums(dati[c("hltprref", "hltprdk", "hltprna")]) > 0
+dati <- dati[!card_miss, ]
+
+
+# clean
+vars_7799 <- c("stflife", "sclmeet", "inprdsc", "hinctnta", "eisced")
+for (v in intersect(vars_7799, names(dati))) dati[[v]][dati[[v]] %in% c(77, 88, 99)] <- NA
+
+vars_789 <- c("hlthhmp", "hltprca")
+for (v in intersect(vars_789, names(dati))) dati[[v]][dati[[v]] %in% c(7, 8, 9)] <- NA
+
+if ("gndr" %in% names(dati)) dati$gndr[dati$gndr %in% 9] <- NA
+if ("agea" %in% names(dati)) dati$agea[dati$agea %in% 999] <- NA
+if ("eisced" %in% names(dati)) dati$eisced[dati$eisced %in% 0] <- NA # 55 = "Other" is a valid answer, kept as a factor level
+dati$chronic11 <- dati$chronic_n
+dati$chronic_n <- dati$chronic_n + (dati$hltprca == 1)
+
+n_total_clean1 <- nrow(dati)  
+dati <- dati %>%
+  drop_na(stflife, chronic_n, sclmeet, inprdsc, hlthhmp, agea, gndr)
+n_total_clean2 <- nrow(dati)
+
+cat(sprintf("\n The sample used in main analysis contain %d responder, Total excluded: %d respondents (%d due to incomplete health-problem checklist, %d due to missingness on other variables)\n",
+            n_total_clean2,
+            n_total_all - n_total_clean2,
+            n_total_all - n_total_clean1,
+            n_total_clean1 - n_total_clean2))
+
+# analysis preparation
+dati <- dati %>%
+  mutate(
+    cntry  = factor(cntry),
+    gndr   = factor(gndr, levels = c(1, 2), labels = c("Male", "Female")),
+    eisced = factor(eisced,
+                    levels = c(1:7, 55),
+                    labels = c("I: <lower secondary", "II: lower secondary",
+                               "IIIb: upper sec (lower tier)", "IIIa: upper sec (upper tier)",
+                               "IV: advanced vocational", "V1: BA level",
+                               "V2: MA or higher", "Other")),
+    
+    hlthhmp_re = 4 - hlthhmp, #reverse the meaning of hlthhmp code
+    
+    chronic_n_c = chronic_n - weighted.mean(chronic_n, pspwght, na.rm = TRUE),
+    chronic11_c = chronic11 - weighted.mean(chronic11, pspwght, na.rm = TRUE),
+    sclmeet_c   = sclmeet   - weighted.mean(sclmeet,   pspwght, na.rm = TRUE),
+    inprdsc_c   = inprdsc   - weighted.mean(inprdsc,   pspwght, na.rm = TRUE),
+    agea_c      = agea      - weighted.mean(agea,      pspwght, na.rm = TRUE),
+    hinctnta_c  = hinctnta  - weighted.mean(hinctnta,  pspwght, na.rm = TRUE) 
+  )
+```
+
+#descriptive statistics (unweighted & weighted)
+```{r}
+w_mean <- function(x, w, na.rm = TRUE) {
+  if (na.rm) { ok <- !is.na(x) & !is.na(w); x <- x[ok]; w <- w[ok] }
+  sum(x * w) / sum(w)
+}
+
+w_sd <- function(x, w, na.rm = TRUE) {
+  # population-weighted SD: sqrt( sum(w * (x - xbar)^2) / sum(w) )
+  # (if you prefer the unbiased variant, replace sum(w) with sum(w) - 1;
+  #  the difference is negligible at N ~ 48k)
+  if (na.rm) { ok <- !is.na(x) & !is.na(w); x <- x[ok]; w <- w[ok] }
+  xbar <- sum(x * w) / sum(w)
+  sqrt(sum(w * (x - xbar)^2) / sum(w))
+}
+
+# --- variables for Table 1 ---
+vars_tab1 <- c("stflife", "chronic_n", "inprdsc", "sclmeet", "hlthhmp_re")
+
+tab1 <- lapply(vars_tab1, function(v) {
+  x <- dati[[v]]
+  data.frame(
+    Variable = v,
+    n        = sum(!is.na(x)),
+    M_unw    = mean(x, na.rm = TRUE),
+    SD_unw   = sd(x,   na.rm = TRUE),
+    Min      = min(x,  na.rm = TRUE),
+    Max      = max(x,  na.rm = TRUE),
+    M_w      = w_mean(x, dati$pspwght),
+    SD_w     = w_sd(x,  dati$pspwght)
+  )
+}) %>%
+  bind_rows() %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+
+print(tab1)
+
+age_tab <- data.frame(
+  Variable = "agea",
+  n        = sum(!is.na(dati$agea)),
+  M_unw    = mean(dati$agea, na.rm = TRUE),
+  SD_unw   = sd(dati$agea,   na.rm = TRUE),
+  Min      = min(dati$agea,  na.rm = TRUE),
+  Max      = max(dati$agea,  na.rm = TRUE),
+  M_w      = w_mean(dati$agea, dati$pspwght),
+  SD_w     = w_sd(dati$agea,  dati$pspwght)
+) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+
+print(age_tab)
+
+# --- Gender: counts and proportions (unweighted & weighted) ---
+gender_tab <- dati %>%
+  group_by(gndr) %>%
+  summarise(
+    n_unw   = n(),
+    pct_unw = round(100 * n() / nrow(dati), 2),
+    # weighted % = group's share of the total weight
+    pct_w   = round(100 * sum(pspwght) / sum(dati$pspwght), 2),
+    .groups = "drop"
+  )
+
+print(gender_tab)
+
+# --- Countries: how many, largest and smallest samples ---
+country_tab <- dati %>%
+  count(cntry, name = "n") %>%
+  arrange(desc(n))
+
+n_countries <- nrow(country_tab)
+cat(sprintf("\nNumber of countries: %d\n", n_countries))
+
+country_tab %>%
+  filter(n == max(n) | n == min(n)) %>%      # handles ties
+  mutate(status = if_else(n == max(n), "largest sample", "smallest sample")) %>%
+  print()
+```
+
+# Models and analysis
+## H1: A greater number of chronic conditions is associated with lower life satisfaction 
+     
+```{r}
+model_H1  <- lm(stflife ~ chronic_n_c +
+    agea_c + gndr + cntry,
+  data = dati,
+  weights = pspwght
+)
+coef(summary(model_H1))["chronic_n_c", ]
+```
+
+## H2: Social resources/Social isolation
+    H2a: Greater confidant availability will be associated with higher life satisfaction.
+    H2b: More frequent social contact will be associated with higher life satisfaction.
+    all significant
+
+```{r}
+model_H2a  <- lm(stflife ~ inprdsc_c +
+    agea_c + gndr + cntry,
+  data = dati,
+  weights = pspwght
+)
+coef(summary(model_H2a))["inprdsc_c", ]
+
+model_H2b  <- lm(stflife ~ sclmeet_c +
+    agea_c + gndr + cntry,
+  data = dati,
+  weights = pspwght
+)
+coef(summary(model_H2b))["sclmeet_c", ]
+
+
+```
+
+## H3
+    H3a: Greater confidant availability will moderate the association in H1, such that the negative     association will be weaker among individuals with greater social support. 
+    
+  H3b: More frequent social contact will moderate the association in H1, such that the negative association will be weaker among individuals with more frequent social contact. 
+
+
+```{r}
+model_H3a  <- lm(stflife ~ chronic_n_c * inprdsc_c + 
+    agea_c + gndr + cntry,
+  data = dati,
+  weights = pspwght
+)
+coef(summary(model_H3a))[c("chronic_n_c",            
+                           "inprdsc_c",              
+                           "chronic_n_c:inprdsc_c"), 
+                         ]
+
+model_H3b  <- lm(stflife ~ chronic_n_c * sclmeet_c + 
+    agea_c + gndr + cntry,
+  data = dati,
+  weights = pspwght
+)
+coef(summary(model_H3b))[c("chronic_n_c",            
+                           "sclmeet_c",              
+                           "chronic_n_c:sclmeet_c"), 
+                         ]
+
+
+```
+
+## output of H1~H3
+```{r}
+report_model <- function(m, focal, label) {
+  s   <- summary(m)
+  ci  <- confint(m, focal, level = 0.95)          # 95% CI for the focal coefficient
+  fst <- s$fstatistic                              # F statistic of the whole model
+  p_f <- pf(fst[1], fst[2], fst[3], lower.tail = FALSE)
+
+  p_val <- s$coefficients[focal, "Pr(>|t|)"]
+  data.frame(
+    model   = label,
+    term    = focal,
+    b       = round(coef(m)[focal], 3),
+    SE      = round(s$coefficients[focal, "Std. Error"], 3),
+    t       = round(s$coefficients[focal, "t value"], 2),
+    p       = ifelse(p_val < .001, "< .001", round(p_val, 3)),
+    CI_low  = round(ci[1], 3),
+    CI_high = round(ci[2], 3),
+    R2      = round(s$r.squared, 3),
+    adjR2   = round(s$adj.r.squared, 3),
+    F_model = round(fst[1], 2),
+    df1     = fst[2],
+    df2     = fst[3],
+    p_F     = ifelse(p_f < .001, "< .001", round(p_f, 3))
+  )
+}
+
+model_summary <- rbind(
+  report_model(model_H1,  "chronic_n_c",            "H1"),
+  report_model(model_H2a, "inprdsc_c",              "H2a"),
+  report_model(model_H2b, "sclmeet_c",              "H2b"),
+  report_model(model_H3a, "chronic_n_c",            "H3a"),
+  report_model(model_H3a, "inprdsc_c",              "H3a"),
+  report_model(model_H3a, "chronic_n_c:inprdsc_c",  "H3a"),
+  report_model(model_H3b, "chronic_n_c",            "H3b"),
+  report_model(model_H3b, "sclmeet_c",              "H3b"),
+  report_model(model_H3b, "chronic_n_c:sclmeet_c",  "H3b")
+)
+print(model_summary)
+
+
+m_h3a_red <- lm(stflife ~ chronic_n_c + inprdsc_c + agea_c + gndr + cntry,
+                data = dati, weights = pspwght)
+aov_a <- anova(m_h3a_red, model_H3a)                    # F test of the interaction term
+dR2_a <- summary(model_H3a)$r.squared - summary(m_h3a_red)$r.squared
+f2_a  <- dR2_a / (1 - summary(model_H3a)$r.squared)
+
+# H3b
+m_h3b_red <- lm(stflife ~ chronic_n_c + sclmeet_c + agea_c + gndr + cntry,
+                data = dati, weights = pspwght)
+aov_b <- anova(m_h3b_red, model_H3b)
+dR2_b <- summary(model_H3b)$r.squared - summary(m_h3b_red)$r.squared
+f2_b  <- dR2_b / (1 - summary(model_H3b)$r.squared)
+
+interaction_es <- data.frame(
+  model    = c("H3a (confidant)", "H3b (contact)"),
+  dR2      = round(c(dR2_a, dR2_b), 4),
+  f2       = round(c(f2_a, f2_b), 4),
+  F_delta  = round(c(aov_a$F[2], aov_b$F[2]), 2),
+  p_delta  = c(aov_a$`Pr(>F)`[2], aov_b$`Pr(>F)`[2])
+)
+interaction_es$p_delta <- ifelse(interaction_es$p_delta < .001,
+                                 "< .001", round(interaction_es$p_delta, 3))
+print(interaction_es)
+```
+
+## H4: Activity limitation (hlthhmp_re) as mediator
+```{r}
+
+c_total <- coef(model_H1)["chronic_n_c"]
+c_total
+
+
+apath <- lm(hlthhmp_re ~ chronic_n_c +
+              agea_c + gndr + cntry,
+            data = dati, weights = pspwght)
+
+bpath <- lm(stflife ~ chronic_n_c + hlthhmp_re +
+              agea_c + gndr + cntry,
+            data = dati, weights = pspwght)
+
+dum <- model.matrix(~ gndr + cntry, data = dati)[, -1]
+colnames(dum) <- make.names(colnames(dum))
+dati_med <- cbind(dati, dum)
+covars <- paste(colnames(dum), collapse = " + ")
+
+model_med <- paste0(
+  "hlthhmp_re ~ a*chronic_n_c + agea_c + ", covars, "\n",
+  "stflife   ~ b*hlthhmp_re + c_prime*chronic_n_c + agea_c + ", covars, "\n",
+  "indirect := a * b\n",
+  "total    := c_prime + (a * b)\n"
+)
+set.seed(123)   
+
+fit_med <- sem(model = model_med, data = dati_med,
+               se = "bootstrap", bootstrap = 1000,
+               sampling.weights = "pspwght")
+summary(fit_med, ci = TRUE, standardized = TRUE)
+
+pe <- parameterEstimates(fit_med, standardized = TRUE, ci = TRUE,
+                         boot.ci.type = "bca.simple")
+
+pe_sel <- pe[pe$op == ":=" | pe$label %in% c("a", "b", "c_prime"),
+             c("lhs", "op", "rhs", "label", "est", "se",
+               "ci.lower", "ci.upper", "pvalue", "std.all")]
+
+# 只对数值列 round
+num_cols <- c("est", "se", "ci.lower", "ci.upper", "pvalue", "std.all")
+pe_sel[, num_cols] <- round(pe_sel[, num_cols], 3)
+
+print(pe_sel)
+
+# proportion mediated (indirect / total)
+ind <- pe$est[pe$lhs == "indirect" & pe$op == ":="]
+tot <- pe$est[pe$lhs == "total"    & pe$op == ":="]
+cat(sprintf("\nProportion mediated: %.1f%%\n", 100 * ind / tot))
+```
+
+
+
+# Show and report
+## for H3 a&b
+```{r}
+sim_slopes(model_H3a, pred = chronic_n_c, modx = inprdsc_c,
+           confint = TRUE, ci.width = 0.95)
+
+# Common legend style: legend inside the plot at the top-right corner,
+# so the black frame keeps the same square proportions regardless of legend length
+leg_alpha <- 0   # legend background transparency: 0 = fully transparent, 1 = opaque
+ss_theme <- theme(
+  legend.position      = c(0.98, 0.98),   # inside the panel, top-right
+  legend.justification = c(1, 1),
+  legend.background    = element_rect(fill = alpha("white", leg_alpha), colour = NA),
+  legend.key.size      = unit(0.45, "cm"),          # smaller legend
+  legend.text          = element_text(size = 8),
+  legend.title         = element_text(size = 9),
+  legend.spacing.y     = unit(0.15, "cm"),
+  panel.border         = element_rect(colour = "black", fill = NA, linewidth = 0.5),  # full black frame
+  axis.line            = element_blank()   # avoid double lines where axis lines meet the frame
+)
+
+p_a <- interact_plot(
+  model_H3a,
+  pred = chronic_n_c, modx = inprdsc_c,
+  interval = TRUE, int.width = 0.95,
+  x.label     = "Chronic condition count (centered)",  # X 轴
+  y.label     = "Life satisfaction (0-10)",             # Y 轴
+  legend.main = "Confidant availability",               # 图例标题
+  modx.labels = c("Few confidants (-1 SD)", "Mean", "Many confidants (+1 SD)")  # 图例条目
+) +
+  theme_classic() +   # white background, no grid lines
+  ss_theme
+p_a
+ggsave("interaction_H3a.png", p_a, width = 6, height = 6, dpi = 300)   # square plot
+
+sim_slopes(model_H3b, pred = chronic_n_c, modx = sclmeet_c,
+           confint = TRUE, ci.width = 0.95)
+p_b <- interact_plot(
+  model_H3b,
+  pred = chronic_n_c, modx = sclmeet_c,
+  interval = TRUE, int.width = 0.95,
+  x.label     = "Chronic condition count (centered)",
+  y.label     = "Life satisfaction (0-10)",
+  legend.main = "Social contact frequency",
+  modx.labels = c("Low (-1 SD)", "Mean", "High (+1 SD)")
+) +
+  theme_classic() +   # white background, no grid lines
+  ss_theme
+p_b
+ggsave("interaction_H3b.png", p_b, width = 6, height = 6, dpi = 300)   # square plot
+
+# ---- for ±1.5 SD plot for showing bigger moderation effect
+
+sd_x <- sd(dati$inprdsc_c)                # ≈ 1.419
+vals <- c(-1.5 * sd_x, 0, 1.5 * sd_x)     # ≈ -2.13, 0, +2.13
+
+# Simple slopes for the text
+sim_slopes(model_H3a, pred = chronic_n_c, modx = inprdsc_c,
+           n.sd = 1.5, confint = TRUE, ci.width = 0.95)
+
+# Plot with custom moderator values
+p_a_15 <- interact_plot(
+  model_H3a,
+  pred = chronic_n_c, modx = inprdsc_c,
+  modx.values = vals,                     # key: custom moderator values
+  interval = TRUE, int.width = 0.95,
+  x.label     = "Chronic condition count (centered)",
+  y.label     = "Life satisfaction (0-10)",
+  legend.main = "Confidant availability",
+  modx.labels = c("Few confidants (-1.5 SD)", "Mean", "Many confidants (+1.5 SD)")
+) +
+  theme_classic() +   # white background, no grid lines
+  ss_theme
+p_a_15
+ggsave("interaction_H3a_15.png", p_a_15, width = 6, height = 6, dpi = 300)   # square plot
+
+# ---- Johnson-Neyman on the original (uncentered) scales ----
+# Plot-only models on the original scales: the interaction term is identical
+# to the main models; only the axis units change.
+model_H3a_plot <- lm(stflife ~ chronic_n * inprdsc + agea_c + gndr + cntry,
+                     data = dati, weights = pspwght)
+
+jn_a <- johnson_neyman(model_H3a_plot, pred = chronic_n, modx = inprdsc,
+                       alpha = .05)
+jn_a              # JN interval table
+
+# JN plot on the original 0-6 scale (slope of chronic_n across confidant availability)
+ss_a <- sim_slopes(model_H3a_plot, pred = chronic_n, modx = inprdsc,
+                   jnplot = TRUE)      # prints simple slopes + JN interval
+jn_plot_a <- ss_a$jn[[1]]$plot +       # the ggplot is stored inside the returned object
+  labs(x = "Confidant availability (0-6)",
+       y = "Slope of chronic condition count",
+       title = NULL,
+       fill = NULL) +                  # remove the odd "cbso1[...]" legend title, keep the colour key
+  theme(legend.position      = c(0.98, 0.98),   # legend inside, top-right, like the SS plots
+        legend.justification = c(1, 1),
+        legend.background    = element_rect(fill = alpha("white", leg_alpha), colour = NA),
+        legend.key.size      = unit(0.45, "cm"),
+        legend.text          = element_text(size = 8),
+        legend.title         = element_text(size = 9),
+        legend.spacing.y     = unit(0.15, "cm"))
+jn_plot_a
+ggsave("jn_H3a.png", jn_plot_a, width = 6, height = 6, dpi = 300)   # square plot
+
+model_H3b_plot <- lm(stflife ~ chronic_n * sclmeet + agea_c + gndr + cntry,
+                     data = dati, weights = pspwght)
+
+jn_b <- johnson_neyman(model_H3b_plot, pred = chronic_n, modx = sclmeet,
+                       alpha = .05)
+jn_b
+
+# JN plot on the original 1-7 scale
+ss_b <- sim_slopes(model_H3b_plot, pred = chronic_n, modx = sclmeet,
+                   jnplot = TRUE)      # prints simple slopes + JN interval
+jn_plot_b <- ss_b$jn[[1]]$plot +       # the ggplot is stored inside the returned object
+  labs(x = "Social contact frequency (1-7)",
+       y = "Slope of chronic condition count",
+       title = NULL,
+       fill = NULL) +                  # remove the odd "cbso1[...]" legend title, keep the colour key
+  theme(legend.position      = c(0.98, 0.98),   # legend inside, top-right, like the SS plots
+        legend.justification = c(1, 1),
+        legend.background    = element_rect(fill = alpha("white", leg_alpha), colour = NA),
+        legend.key.size      = unit(0.45, "cm"),
+        legend.text          = element_text(size = 8),
+        legend.title         = element_text(size = 9),
+        legend.spacing.y     = unit(0.15, "cm"))
+jn_plot_b
+ggsave("jn_H3b.png", jn_plot_b, width = 6, height = 6, dpi = 300)   # square plot
+
+
+
+# ---- combine the four plots into one 2x2 figure ----
+# top-left: interaction H3a; top-right: interaction H3b
+# bottom-left: JN H3a; bottom-right: JN H3b
+Figure_1 <- (p_a | p_b) /
+            (jn_plot_a | jn_plot_b) +
+  plot_annotation(tag_levels = "a")   # panel labels (a)-(d); remove if unwanted
+Figure_1
+ggsave("Figure_1.png", Figure_1, width = 12, height = 12, dpi = 300)
+
+
+Figure_1 <- (p_a | p_b) / (jn_plot_a | jn_plot_b) + plot_annotation(tag_levels = "a")
+ggsave("Figure_1.png", Figure_1, width = 12, height = 12, dpi = 300)
+
+```
+## for H4
+```{r}
+P2 <- grViz("
+digraph path {
+  graph [rankdir = LR]
+  node [shape = rectangle, style = filled, fillcolor = white]
+  X [label = 'Chronic\nconditions']
+  M [label = 'Activity\nlimitation']
+  Y [label = 'Life\nsatisfaction']
+  X -> M [label = 'a = 0.131***']
+  M -> Y [label = 'b = -0.699***']
+  X -> Y [label = 'c′ = -0.089***']
+}")
+
+P2 %>%
+  DiagrammeRsvg::export_svg() %>%
+  charToRaw() %>%
+  rsvg::rsvg_png("Figure_2.png", width = 2000)   # 横向图给大宽度，比例自动
+```
+
+# Sensitivity analysis
+
+Overview of sensitivity analyses:
+
+- **SA_1**: Both moderators in one joint model — tests whether the two buffering effects are independent.
+- **SA_2**: Education and income added as controls — reruns H3 with `eisced` and `hinctnta_c`.
+- **SA_3**: Cancer excluded from the condition count — reruns H3 with the 11-item count (`chronic11_c`).
+- **SA_4**: Respondents with no conditions excluded — reruns H3 on the subsample with `chronic_n >= 1`.
+- **SA_5**: Country as random intercept — multilevel models as an alternative to country fixed effects; reports the null-model ICC.
+- **SA_6**: Moderators recoded into 3 categories — reruns H3 with categorical moderators.
+- **SA_7**: Alternative weighting — reruns H3 with `anweight` and unweighted.
+- **SA_8**: Cluster-robust standard errors — SEs clustered by country.
+- **SA_9**: Core chronic-disease count (4 items) — reruns H3 with `chronic_core_c` instead of the full count.
+```{r}
+# SA sample: the main drop_na no longer removes rows missing eisced/hinctnta,
+# so a second drop_na on these two variables defines the sample for SA_1/SA_2
+dati_sa2 <- dati %>%
+  drop_na(eisced, hinctnta)
+cat(sprintf("Main sample N = %d; SA sample N = %d (%d extra respondents excluded)\n",
+            nrow(dati), nrow(dati_sa2), nrow(dati) - nrow(dati_sa2)))
+
+# SA_1 ----
+# Both moderators and their interactions in a single model:
+# tests whether the two buffering effects are independent.
+model_H3_merge  <- lm(stflife ~ chronic_n_c * inprdsc_c +
+    chronic_n_c * sclmeet_c +
+      inprdsc_c * sclmeet_c + 
+    agea_c + gndr + cntry + eisced + hinctnta_c,
+  data = dati,
+  weights = pspwght
+)
+
+coef(summary(model_H3_merge))[c("chronic_n_c",            
+                           "inprdsc_c",
+                           "sclmeet_c",
+                           "chronic_n_c:inprdsc_c",
+                           "chronic_n_c:sclmeet_c"), 
+                         ]
+
+# SA_2 ----
+# H3 rerun with education and income added as controls (eisced, hinctnta_c),
+# on the SA sample where these two variables are complete.
+
+
+model_H3a_sa2 <- lm(stflife ~ chronic_n_c * inprdsc_c +
+    agea_c + gndr + cntry + eisced + hinctnta_c,
+  data = dati_sa2, weights = pspwght)
+coef(summary(model_H3a_sa2))[c("chronic_n_c", "inprdsc_c", "chronic_n_c:inprdsc_c"), ]
+
+model_H3b_sa2 <- lm(stflife ~ chronic_n_c * sclmeet_c +
+    agea_c + gndr + cntry + eisced + hinctnta_c,
+  data = dati_sa2, weights = pspwght)
+coef(summary(model_H3b_sa2))[c("chronic_n_c", "sclmeet_c", "chronic_n_c:sclmeet_c"), ]
+
+# SA_3 ----
+# H3 rerun with the 11-item condition count (chronic11_c), i.e., cancer excluded.
+# Cancer differs from the other items (lifetime vs. 12-month window, 3 answer options),
+# so this tests sensitivity of the results to whether cancer is counted.
+
+model_H3a_sa3 <- lm(stflife ~ chronic11_c  * inprdsc_c +
+    agea_c + gndr + cntry,
+  data = dati, weights = pspwght)
+coef(summary(model_H3a_sa3))[c("chronic11_c", "inprdsc_c", "chronic11_c:inprdsc_c"), ]
+
+model_H3b_sa3 <- lm(stflife ~ chronic11_c  * sclmeet_c +
+    agea_c + gndr + cntry,
+  data = dati, weights = pspwght)
+coef(summary(model_H3b_sa3))[c("chronic11_c", "sclmeet_c", "chronic11_c:sclmeet_c"), ]
+
+# SA_4 ----
+# H3 rerun on the subsample with at least one condition (chronic_n >= 1):
+# tests whether the moderation holds when respondents without conditions are excluded.
+dati_sa4 <- dati %>%
+  filter(chronic_n >= 1)
+cat(sprintf("SA_4 sample N = %d (excluded %d respondents with chronic_n = 0 from %d)\n",
+            nrow(dati_sa4), nrow(dati) - nrow(dati_sa4), nrow(dati)))
+
+model_H3a_sa4 <- lm(stflife ~ chronic_n_c * inprdsc_c +
+    agea_c + gndr + cntry,
+  data = dati_sa4, weights = pspwght)
+coef(summary(model_H3a_sa4))[c("chronic_n_c", "inprdsc_c", "chronic_n_c:inprdsc_c"), ]
+
+model_H3b_sa4 <- lm(stflife ~ chronic_n_c * sclmeet_c +
+    agea_c + gndr + cntry,
+  data = dati_sa4, weights = pspwght)
+coef(summary(model_H3b_sa4))[c("chronic_n_c", "sclmeet_c", "chronic_n_c:sclmeet_c"), ]
+
+# SA_5 ----
+# Multilevel models with country random intercept as an alternative to country fixed effects.
+
+model_H3a_mixed <- lmer(stflife ~ chronic_n_c * inprdsc_c +
+                          agea_c + gndr + (1 | cntry),
+                        data = dati, weights = pspwght)
+summary(model_H3a_mixed)
+coef(summary(model_H3a_mixed))[c("chronic_n_c", "inprdsc_c", "chronic_n_c:inprdsc_c"), ]
+
+model_H3b_mixed <- lmer(stflife ~ chronic_n_c * sclmeet_c +
+                          agea_c + gndr + (1 | cntry),
+                        data = dati, weights = pspwght)
+summary(model_H3b_mixed)
+coef(summary(model_H3b_mixed))[c("chronic_n_c", "sclmeet_c", "chronic_n_c:sclmeet_c"), ]
+
+performance::icc(model_H3a_mixed)   # conditional ICC (with predictors)
+
+ml_null <- lmer(stflife ~ 1 + (1 | cntry), data = dati)
+performance::icc(ml_null)
+
+# SA_6 ----
+# Moderators recoded into 3 categories (both are 7-level ordinal scales,
+# sclmeet 1-7, inprdsc 0-6): tests sensitivity to treating them as quasi-continuous.
+dati_sa6 <- dati %>%
+  mutate(
+    inprdsc_3 = factor(case_when(inprdsc == 0    ~ "none",
+                                  inprdsc %in% 1:3 ~ "few",
+                                  inprdsc %in% 4:6 ~ "many"),
+                        levels = c("none", "few", "many")),   # ref = none
+    sclmeet_3 = factor(case_when(sclmeet <= 3      ~ "low",
+                             sclmeet %in% 4:5  ~ "mid",
+                             sclmeet >= 6      ~ "high"),
+                   levels = c("low", "mid", "high"))          # ref = low
+  )
+
+# H3a: confidants in 3 categories
+model_H3a_sa6 <- lm(stflife ~ chronic_n_c * inprdsc_3 +
+                      agea_c + gndr + cntry,
+                    data = dati_sa6, weights = pspwght)
+summary(model_H3a_sa6)
+
+model_H3a_sa6_red <- lm(stflife ~ chronic_n_c + inprdsc_3 +
+                          agea_c + gndr + cntry,
+                        data = dati_sa6, weights = pspwght)
+anova(model_H3a_sa6_red, model_H3a_sa6)   # joint F test for the interaction block
+
+# H3b: contact frequency in 3 categories
+model_H3b_sa6 <- lm(stflife ~ chronic_n_c * sclmeet_3 +
+                      agea_c + gndr + cntry,
+                    data = dati_sa6, weights = pspwght)
+summary(model_H3b_sa6)
+
+model_H3b_sa6_red <- lm(stflife ~ chronic_n_c + sclmeet_3 +
+                          agea_c + gndr + cntry,
+                        data = dati_sa6, weights = pspwght)
+anova(model_H3b_sa6_red, model_H3b_sa6)
+
+# SA_7 ----
+# Weighting scheme: main analysis uses pspwght; this reruns H3 with anweight and unweighted.
+# (In ESS11 anweight equals pspwght, so the real contrast is the unweighted version.)
+
+# (a) anweight version
+model_H3a_anw <- lm(stflife ~ chronic_n_c * inprdsc_c +
+                      agea_c + gndr + cntry,
+                    data = dati, weights = anweight)
+coef(summary(model_H3a_anw))[c("chronic_n_c", "inprdsc_c", "chronic_n_c:inprdsc_c"), ]
+
+model_H3b_anw <- lm(stflife ~ chronic_n_c * sclmeet_c +
+                      agea_c + gndr + cntry,
+                    data = dati, weights = anweight)
+coef(summary(model_H3b_anw))[c("chronic_n_c", "sclmeet_c", "chronic_n_c:sclmeet_c"), ]
+
+# (b) unweighted version
+model_H3a_unw <- lm(stflife ~ chronic_n_c * inprdsc_c +
+                      agea_c + gndr + cntry,
+                    data = dati)
+coef(summary(model_H3a_unw))[c("chronic_n_c", "inprdsc_c", "chronic_n_c:inprdsc_c"), ]
+
+model_H3b_unw <- lm(stflife ~ chronic_n_c * sclmeet_c +
+                      agea_c + gndr + cntry,
+                    data = dati)
+coef(summary(model_H3b_unw))[c("chronic_n_c", "sclmeet_c", "chronic_n_c:sclmeet_c"), ]
+
+# SA_8 ----
+# Cluster-robust standard errors (clustered by country): respondents within a country are
+# correlated, so ordinary SEs are too small and p-values too optimistic.
+# Coefficients unchanged; only SEs and confidence intervals change.
+
+
+model_H3a_rob <- lm_robust(stflife ~ chronic_n_c * inprdsc_c +
+                             agea_c + gndr + cntry,
+                           data = dati, weights = pspwght, clusters = cntry)
+coef(summary(model_H3a_rob))[c("chronic_n_c", "inprdsc_c", "chronic_n_c:inprdsc_c"), ]
+
+model_H3b_rob <- lm_robust(stflife ~ chronic_n_c * sclmeet_c +
+                             agea_c + gndr + cntry,
+                           data = dati, weights = pspwght, clusters = cntry)
+coef(summary(model_H3b_rob))[c("chronic_n_c", "sclmeet_c", "chronic_n_c:sclmeet_c"), ]
+
+# SA_9 ----
+# Alternative condition count (core chronic diseases, 0-4): heart/circulation, high blood
+# pressure, breathing problems, diabetes. The other 7 items are symptom-like.
+# Tests sensitivity of the moderation to mixing symptoms into the count.
+dati_sa9 <- dati %>%
+  mutate(
+    chronic_core   = hltprhc + hltprhb + hltprbp + hltprdi,
+    chronic_core_c = chronic_core - weighted.mean(chronic_core, pspwght)
+  )
+
+model_H3a_sa9 <- lm(stflife ~ chronic_core_c * inprdsc_c +
+                      agea_c + gndr + cntry,
+                    data = dati_sa9, weights = pspwght)
+coef(summary(model_H3a_sa9))[c("chronic_core_c", "inprdsc_c", "chronic_core_c:inprdsc_c"), ]
+
+model_H3b_sa9 <- lm(stflife ~ chronic_core_c * sclmeet_c +
+                      agea_c + gndr + cntry,
+                    data = dati_sa9, weights = pspwght)
+coef(summary(model_H3b_sa9))[c("chronic_core_c", "sclmeet_c", "chronic_core_c:sclmeet_c"), ]
+
+```
