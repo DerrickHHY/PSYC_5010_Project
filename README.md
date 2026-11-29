@@ -39,6 +39,7 @@ Details of all measures, tables (Tables 1–4), figures, and the nine sensitivit
 ```
 .
 ├── README.md
+├── Supplementary_Material.pdf        # Supplementary Material (compiled PDF)
 ├── Analysis_Output/
 │   ├── ESS11e04_2.csv                 # raw ESS11 data
 │   ├── ESS11e04_2 codebook.html       # official ESS codebook
@@ -52,6 +53,7 @@ Details of all measures, tables (Tables 1–4), figures, and the nine sensitivit
 | File | What it is / why it matters |
 |---|---|
 | `README.md` | This document: project overview, file guide, and instructions for reproducing the analysis. |
+| `Supplementary_Material.pdf` | The compiled PDF of the Supplementary Material: full item-level measurement details, Tables 1–4, Figures 1–2 (embedded), and the complete specifications and results of the nine sensitivity analyses. |
 | `Analysis_Output/ESS11e04_2.csv` | The raw data file (ESS Round 11 integrated file, edition 4.2) on which all analyses are based. It must stay in the same folder as the Rmd script, which reads it by a relative path. |
 | `Analysis_Output/ESS11e04_2 codebook.html` | The official ESS codebook documenting every variable in the data file: question wording, response scales, and the non-substantive codes (77/88/99, 7/8/9, 999, 9) that the script recodes to missing. |
 | `Analysis_Output/PSYC5010_Group_Project.Rmd` | The complete, reproducible analysis script: data cleaning, descriptive statistics, main-effect, moderation, and mediation models, figure generation, and the nine sensitivity analyses. |
